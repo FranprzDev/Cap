@@ -832,6 +832,7 @@ process.on("unhandledRejection", (error) => {
 let draining = false;
 // Slots holding a prefetched (already reserved) next task, once it is known.
 const reserved = new Map<number, WorkItem | null>();
+const cancelled = new Set<string>();
 const busySince = new Map<number, number>();
 
 function exitWhenIdle() {
@@ -864,6 +865,7 @@ async function slotLoop(slot: number) {
 			continue;
 		}
 		let task: WorkItem | null = null;
+		const prefetched = next !== null;
 		try {
 			task = next ? await next : await poll(kinds);
 		} catch (error) {
@@ -875,6 +877,7 @@ async function slotLoop(slot: number) {
 			reserved.delete(slot);
 		}
 		if (!task) continue;
+		if (prefetched && cancelled.delete(task.taskId)) continue;
 		// Reserve the following task near the end of this one and start its
 		// source download (queued work only; never a hedge).
 		const prefetchNext = () => {
@@ -882,12 +885,24 @@ async function slotLoop(slot: number) {
 			reserved.set(slot, null);
 			next = poll(kinds, true)
 				.then((upcoming) => {
+					if (upcoming && cancelled.delete(upcoming.taskId)) {
+						reserved.delete(slot);
+						return null;
+					}
 					if (upcoming) {
 						reserved.set(slot, upcoming);
 						if (upcoming.kind !== "transcode") {
 							cacheFor(upcoming.jobId)
 								.materialize(upcoming.files)
 								.catch(() => {});
+						}
+					}
+					if (![...reserved.values()].some((task) => task === null)) {
+						for (const taskId of cancelled) {
+							const held =
+								[...busy.values()].some((task) => task.taskId === taskId) ||
+								[...reserved.values()].some((task) => task?.taskId === taskId);
+							if (!held) cancelled.delete(taskId);
 						}
 					}
 					return upcoming;
@@ -1024,6 +1039,17 @@ async function usage() {
 }
 
 function cancel(taskIds: string[]) {
+	const busyIds = new Set([...busy.values()].map((task) => task.taskId));
+	const reservedIds = new Set(
+		[...reserved.values()]
+			.filter((task): task is WorkItem => task !== null)
+			.map((task) => task.taskId),
+	);
+	const prefetching = [...reserved.values()].some((task) => task === null);
+	for (const taskId of taskIds) {
+		if (busyIds.has(taskId)) continue;
+		if (reservedIds.has(taskId) || prefetching) cancelled.add(taskId);
+	}
 	for (const [slot, task] of busy) {
 		if (!taskIds.includes(task.taskId)) continue;
 		console.log(`cancelling ${task.taskId}`);
@@ -1034,6 +1060,11 @@ function cancel(taskIds: string[]) {
 		// SIGKILL: a stopped or wedged engine never acts on SIGTERM and would
 		// hold its slot until the watchdog gave up on it too.
 		engines[slot]?.kill("SIGKILL");
+	}
+	for (const [slot, task] of reserved) {
+		if (!task || !taskIds.includes(task.taskId)) continue;
+		console.log(`dropping reserved ${task.taskId}`);
+		reserved.delete(slot);
 	}
 }
 
